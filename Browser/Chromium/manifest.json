@@ -1,0 +1,19 @@
+{
+  "name": "Download with Nova",
+  "version": "0.2.3",
+  "manifest_version": 3,
+  "description": "Open Save As for links sent to Nova. Enable optional direct download handling with the toolbar button.",
+  "permissions": [
+    "contextMenus",
+    "nativeMessaging",
+    "downloads",
+    "storage"
+  ],
+  "action": {
+    "default_title": "Download with Nova"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApQm/Fna8f1239IOdHk+iFCfSv2ojMBnXfA7gNzKqkiWDq1qiSZ0g8frN78FiwcQMNHzsMGp7lh9yKZr7ljntKpsZwINbhnWFbsgqxb7aH74oH6m5zE8zimOdBjfKoptF7d4hdLeLLFwW65pq91aRAjFgGCJ7kXIcOSAcCr4r7GW9z152ZOb/QgiS4YDChK5DajN7WbARX8Ux+tHPCqEshn1KVXx5gOvsQivWEMQUcxcJaDIXA0bajSOeIOmvylHeWuDsiWKLmeCwtaxQDU736ZxkTZU2DOCTyR9xGv18DJo80rqMKhDhw2Km0Vp1EcUbN8ARtXIOLD9hgY3ahlpbwQIDAQAB"
+}

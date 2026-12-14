@@ -1,0 +1,25 @@
+{
+  "name": "Download with Nova",
+  "version": "0.2.3",
+  "manifest_version": 3,
+  "description": "Open Save As for links sent to Nova. Enable optional direct download handling with the toolbar button.",
+  "permissions": [
+    "contextMenus",
+    "nativeMessaging",
+    "downloads",
+    "storage"
+  ],
+  "action": {
+    "default_title": "Download with Nova"
+  },
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "download@nova.local"
+    }
+  }
+}

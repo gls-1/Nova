@@ -1,0 +1,8 @@
+/target/
+/nova
+/*.exe
+/*.AppImage
+/*.tar.xz
+/*.zip
+/SHA256SUMS.txt
+/squashfs-root/

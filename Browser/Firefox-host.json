@@ -1,0 +1,9 @@
+{
+  "name": "org.nova.rust.download",
+  "description": "Choose a location for a Nova download",
+  "path": "nova-host.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "download@nova.local"
+  ]
+}
