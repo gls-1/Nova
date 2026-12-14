@@ -10,9 +10,9 @@ Open **Releases**, choose a build and expand **Assets**. This is an unsigned tes
 
 | Edition | Download | Start |
 | --- | --- | --- |
-| Windows x64 | Nova-0.2.9-Windows-x64.exe | Double-click the executable. |
-| Linux x86-64 | Nova-0.2.9-x86_64.AppImage | Enable execution in file properties, then open it. |
-| Rust source | Nova-0.2.9-source.zip | Extract and build with Cargo. See below. |
+| Windows x64 | Nova-0.2.9-Clean-Windows-x64.exe | Double-click the executable. |
+| Linux x86-64 | Nova-0.2.9-Clean-x86_64.AppImage | Enable execution in file properties, then open it. |
+| Rust source | Nova-0.2.9-Clean-source.zip | Extract and build with Cargo. See below. |
 
 The Windows and Linux binaries run without Rust or Python. Press **F1** for keyboard shortcuts and help. Press **Ctrl+N** to open a second window. Use **+ Download** to queue a direct link. Leave the file name blank to use the name in the URL.
 
@@ -21,8 +21,8 @@ The Windows and Linux binaries run without Rust or Python. Press **F1** for keyb
 Use a graphical X11 or Wayland session with OpenGL, libxkbcommon and glibc 2.39 or newer. Check the version with `ldd --version`. An older system may need a local build. From the download folder you can also run
 
 ```sh
-chmod +x Nova-0.2.9-x86_64.AppImage
-./Nova-0.2.9-x86_64.AppImage
+chmod +x Nova-0.2.9-Clean-x86_64.AppImage
+./Nova-0.2.9-Clean-x86_64.AppImage
 ```
 
 If mounting fails, append `--appimage-extract-and-run`. For a minimal i3 setup, install xdg-utils and set TERMINAL to your preferred terminal executable. Optional integrations use GTK 3 for Open With, GVfs for remote folders, and udisks2 with a polkit agent for drive management. The portable editions omit the optional browser helper. Keep default folder handling disabled for portable installations.
@@ -39,7 +39,7 @@ Look for nova or nova.exe under target/release. On Linux, run `cargo test --lock
 
 ## Artwork
 
-Nova Classic is the two-layer flame on a white squircle. Keep nova.ico and nova.png together when updating the artwork. Windows uses all nine icon sizes. Both app windows load the first 256 px PNG from the ICO. The Linux desktop entry uses nova.png.
+Nova Clean is the two-layer flame on a white squircle. Keep nova.ico and nova.png together when updating the artwork. Windows uses all nine icon sizes. Both app windows load the first 256 px PNG from the ICO. The Linux desktop entry uses nova.png.
 
 ## Preparing a GitHub release
 
