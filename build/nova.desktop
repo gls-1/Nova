@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nova
+GenericName=File Manager
+Comment=Browse files and manage transfers
+Exec=nova %F
+Icon=nova
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=nova
