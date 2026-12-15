@@ -59,12 +59,26 @@ mod interface {
         rect
     }
     // ── Preferences and original Nova color tokens ──────────────────────────────
-    const THEMES: [&str; 6] = ["Red", "Blue", "Green", "Pink", "Purple", "Dark"];
+    const THEMES: [(usize, &str); 6] = [
+        (NOVA_THEME, "Nova"),
+        (0, "Red"),
+        (1, "Blue"),
+        (2, "Green"),
+        (3, "Pink"),
+        (5, "Dark"),
+    ];
+    fn theme_index(id: usize) -> usize {
+        THEMES.iter().position(|t| t.0 == id).unwrap_or(0)
+    }
+    pub(super) fn saved_theme(id: usize) -> usize {
+        THEMES[theme_index(id)].0
+    }
     const SORT: [&str; 4] = ["Last modified", "Name", "Size", "Type"];
     #[derive(Clone, Copy)]
     pub(super) struct Ink {
         accent: Color32,
         folder: Color32,
+        folder_tab: Color32,
         side: Color32,
         sel: Color32,
         bar: Color32,
@@ -77,13 +91,13 @@ mod interface {
     }
     pub(super) fn palette(i: usize) -> Ink {
         let [accent, folder, side, sel, bar] = [
+            [0xd62413, 0xffc400, 0xfff7ed, 0xffe4cc, 0x47211b],
             [0xbf3344, 0xee6671, 0xfff2f2, 0xffe0e1, 0x401e28],
             [0x2063be, 0x589bfa, 0xeff6ff, 0xdaeaff, 0x142e51],
             [0x087354, 0x29ad84, 0xeff9f4, 0xd5f4e6, 0x11382f],
             [0xb12877, 0xed70b1, 0xfff0f8, 0xffdff0, 0x45233c],
-            [0x5047ca, 0x827bf0, 0xf3f5fa, 0xeeedff, 0x202941],
             [0xab9dff, 0x827bf0, 0x171d2a, 0x403c68, 0x101522],
-        ][i.min(5)]
+        ][theme_index(i)]
         .map(rgb);
         let [paper, text, muted] = if i == 5 {
             [0x202635, 0xeef1fa, 0xbac4dc]
@@ -93,6 +107,11 @@ mod interface {
         Ink {
             accent,
             folder,
+            folder_tab: if i == NOVA_THEME {
+                rgb(0xff6500)
+            } else {
+                accent
+            },
             side,
             sel,
             bar,
@@ -200,7 +219,11 @@ mod interface {
             Visuals::light()
         };
         v.panel_fill = c.paper;
-        v.window_fill = if i == 5 { rgb(0x30394c) } else { rgb(0xf1f4fa) };
+        v.window_fill = match i {
+            5 => rgb(0x30394c),
+            NOVA_THEME => rgb(0xfff7ed),
+            _ => rgb(0xf1f4fa),
+        };
         v.window_stroke = Stroke::NONE;
         v.popup_shadow = epaint::Shadow::NONE;
         v.menu_corner_radius = CornerRadius::ZERO;
@@ -254,7 +277,7 @@ mod interface {
             })
             .unwrap_or_default()
     }
-    fn bytes(n: u64) -> String {
+    pub(super) fn bytes(n: u64) -> String {
         let mut s = n as f64;
         for unit in ["B", "KB", "MB", "GB", "TB", "PB"] {
             if s < 1024. || unit == "PB" {
@@ -414,8 +437,8 @@ mod interface {
             );
         };
         if e.dir {
-            shape(-0.23, -0.285, 0.43, 0.21, c.accent);
-            shape(0., 0.05, 0.9, 0.71, c.accent);
+            shape(-0.23, -0.285, 0.43, 0.21, c.folder_tab);
+            shape(0., 0.05, 0.9, 0.71, c.folder_tab);
             shape(0., 0.105, 0.94, 0.6, c.folder);
         } else {
             let color = match e.extension() {
@@ -469,16 +492,20 @@ mod interface {
                 .corner_radius(20),
         )
     }
+    const MENU_WIDTH: f32 = 238.;
     // Menu geometry and accelerator labels are shared by all popup locations.
     fn menu_style(ui: &mut Ui) {
         let row = ((ui.ctx().screen_rect().height() - 52.) / 16.).clamp(25., 32.);
-        ui.set_min_width(238.);
+        ui.set_min_width(MENU_WIDTH);
         ui.spacing_mut().item_spacing.y = 1.;
         ui.spacing_mut().interact_size.y = row;
         ui.spacing_mut().button_padding = vec2(10., 3.);
         ui.style_mut()
             .text_styles
             .insert(TextStyle::Button, FontId::proportional(14.));
+        // Nova's selected tint used to match the popup background exactly.
+        let nova = ui.visuals().window_fill == rgb(0xfff7ed)
+            && ui.visuals().override_text_color != Some(Color32::WHITE);
         let widgets = &mut ui.visuals_mut().widgets;
         for state in [
             &mut widgets.inactive,
@@ -488,6 +515,12 @@ mod interface {
         ] {
             state.corner_radius = CornerRadius::ZERO;
             state.expansion = 0.;
+        }
+        if nova {
+            for state in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+                state.weak_bg_fill = rgb(0xffbe85);
+                state.bg_fill = state.weak_bg_fill;
+            }
         }
     }
     fn shortcut(label: &str) -> &'static str {
@@ -521,14 +554,35 @@ mod interface {
             false
         }
     }
-    fn split(ui: &mut Ui, label: &str, f: impl FnOnce(&mut Ui)) -> bool {
+    // egui anchors children at the parent’s right edge before constraining to screen.
+    // Offset from that anchor so the child never slides back over its parent.
+    fn cascade(ui: &mut Ui, label: &str, f: impl FnOnce(&mut Ui, bool)) -> Response {
         menu_style(ui);
+        let margin = Frame::menu(ui.style()).total_margin();
+        let width = MENU_WIDTH + margin.sum().x;
+        let left = ui.min_rect().left() - margin.left;
+        let screen = ui.ctx().screen_rect();
+        let right_space = screen.right() - left - width;
+        let left_space = left - screen.left();
+        let step = width + 2.;
+        let needed = if label == "More" { 2. * step } else { step };
+        let flip = right_space < needed && left_space > right_space;
+        let space = if flip { left_space } else { right_space };
+        let prev = ui.spacing().menu_spacing;
+        ui.spacing_mut().menu_spacing = if flip { -width - step } else { 2. };
         let r = ui
             .menu_button(label, |ui| {
                 menu_style(ui);
-                f(ui)
+                ui.spacing_mut().menu_spacing = if flip { -width - step } else { 2. };
+                f(ui, space >= 2. * step)
             })
             .response;
+        ui.spacing_mut().menu_spacing = prev;
+        r
+    }
+    fn split(ui: &mut Ui, label: &str, f: impl FnOnce(&mut Ui)) -> bool {
+        menu_style(ui);
+        let r = cascade(ui, label, |ui, _| f(ui));
         menu_hint(ui, &r, label);
         if r.clicked() {
             ui.close_menu();
@@ -547,7 +601,11 @@ mod interface {
             Align2::RIGHT_CENTER,
             hint,
             FontId::proportional(14.),
-            ui.visuals().weak_text_color(),
+            if ui.visuals().override_text_color == Some(Color32::WHITE) {
+                rgb(0xdce3ef)
+            } else {
+                ui.visuals().weak_text_color()
+            },
         );
     }
 
@@ -599,7 +657,7 @@ mod interface {
                 ("Downloads","Use + Download for a direct HTTP or HTTPS link. Leave File name blank to use the name from the link, or include the extension when naming it yourself. Destination path is the folder. Click Download to queue it directly. Existing names get a numbered copy. Cancel leaves the queue untouched."),
                 ("From a browser","Install the optional Nova browser connector to send links from Chrome, Edge or Firefox. Right-click a link and choose Download with Nova. Automatic handling is optional. Sign-in cookies stay in the browser."),
                 ("Processes","Click the bottom bar to view jobs and history. Drag waiting jobs to reorder them. Right-click a job for details, cancellation or retry. All Nova windows share the queue."),
-                ("Search","Current-folder results appear first, followed by indexed drives. Try images, videos or <1gb. Nova checks local drives in the background. Searching a title also finds EXEs inside matching installation folders. Rebuild the index in Settings for an immediate rescan."),
+                ("Search","Current-folder results appear first, followed by indexed drives. Try images, videos or <1gb. Add , here to search only this folder (e.g. images, here). Nova checks local drives in the background. Searching a title also finds EXEs inside matching installation folders. Rebuild the index in Settings for an immediate rescan."),
                 #[cfg(target_os="linux")]
 ("Linux desktop","Install Nova with install.sh to enable default folder handling. Use Zenity or KDialog for Save As. Use Drives + to mount a partition. Right-click a mounted drive to unmount, eject or open the system format dialog. Connect to server accepts sftp:// and smb:// locations or a mounted folder. Set TERMINAL to your preferred terminal executable."),
 #[cfg(windows)]
@@ -705,6 +763,17 @@ mod interface {
                 ui.set_height(40.);
                 let m = menu::menu_custom_button(ui, Button::new("").min_size(Vec2::splat(36.)).frame(false), |ui| {
                     menu_style(ui);
+                    // Paint behind the entire popup, including its margin, without a shadow.
+                    let bg=ui.painter().add(Shape::Noop);
+                    let light=s.prefs.theme!=5;
+                    if light {
+                        let v=ui.visuals_mut();
+                        v.override_text_color=Some(Color32::WHITE);
+                        for w in [&mut v.widgets.hovered,&mut v.widgets.active,&mut v.widgets.open]{
+                            w.weak_bg_fill=Color32::from_white_alpha(40);
+                            w.bg_fill=w.weak_bg_fill;
+                        }
+                    }
                     if choice(ui, "New window") {
                         s.windows.push(self.dir.clone())
                     }
@@ -716,12 +785,15 @@ mod interface {
                         }
                     }
                     if choice(ui, "Settings") {
+                        self.settings_status.clear();self.confirm_cache=false;
+                        self.portable_requested=PORTABLE.get().is_some();
                         self.draft = s.prefs.clone();
                         #[cfg(any(windows,target_os="linux"))]
                         { self.folder_default=folder_handler::enabled().ok().map(|v|(v,v)); }
                         self.dialog = Some(Dialog::Settings)
                     }
                     if choice(ui,"Readme"){self.dialog=Some(Dialog::Readme)}
+                    if light {ui.painter().set(bg,Shape::rect_filled(ui.min_rect().expand(5.),0,c.bar));}
                 })
                 .response;
                 icon(ui.painter(), m.rect.center(), 0, c.text);
@@ -826,6 +898,7 @@ mod interface {
                     if a.changed() {
                         self.manual_search_sort=false;
                         self.stop.store(true,Relaxed);
+                        self.searching=false;
                         self.pending = Some(Instant::now());
                         self.clear_selection();
                         self.reset_scroll = true;
@@ -1081,11 +1154,18 @@ mod interface {
         }
         fn columns(&mut self, ui: &mut Ui, s: &mut Shared, c: Ink) {
             let total_width = ui.available_width() - LIST_GUTTER;
+            // Register behind the controls, then merge their responses so primary
+            // clicks still sort and secondary clicks anywhere use the folder menu.
+            let bounds =
+                Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), 32.));
+            let mut row_menu = ui.interact(bounds, ui.id().with("sort-row-menu"), Sense::click());
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 32.;
                 ui.add_space(4.);
                 for (i, label) in ["Grid", "List", "Tree"].iter().enumerate() {
-                    if tool(ui, i + 4, label, s.prefs.view == i, true, c).clicked() {
+                    let view = tool(ui, i + 4, label, s.prefs.view == i, true, c);
+                    row_menu |= view.clone();
+                    if view.clicked() {
                         s.prefs.view = i;
                         self.reset_scroll = true;
                         self.rebuild(s);
@@ -1110,6 +1190,7 @@ mod interface {
                             }
                         });
                     let dropdown = sort_box.response.rect;
+                    row_menu |= sort_box.response;
                     let (slot, button) =
                         ui.allocate_exact_size(Vec2::splat(dropdown.height()), Sense::click());
                     let rect = Rect::from_center_size(
@@ -1122,6 +1203,7 @@ mod interface {
                         if button.hovered() { c.sel } else { c.side },
                     );
                     direction(ui.painter(), rect.center(), &s.prefs, c.accent);
+                    row_menu |= button.clone();
                     if button
                         .on_hover_text(if s.prefs.desc {
                             "Sort ascending"
@@ -1141,6 +1223,7 @@ mod interface {
                             r.min.x = ui.next_widget_position().x + 4.;
                         }
                         let b = ui.interact(r, ui.id().with(("column", i)), Sense::click());
+                        row_menu |= b.clone();
                         let active = i == s.prefs.sort;
                         let len = ui
                             .painter()
@@ -1188,6 +1271,10 @@ mod interface {
                     }
                 }
             });
+            if row_menu.secondary_clicked() {
+                self.clear_selection();
+            }
+            row_menu.context_menu(|ui| self.context(ui, s, true));
         }
     }
 
@@ -1406,14 +1493,10 @@ mod interface {
                 }))
                 .show(ctx, |ui| {
                     self.columns(ui, s, c);
-                    if self.searching || s.catalog.building.load(Relaxed) {
+                    if self.searching {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(if self.searching {
-                                "Searching…"
-                            } else {
-                                "Indexing…"
-                            });
+                            ui.label("Searching…");
                         });
                     }
                     let area = ui.available_rect_before_wrap();
@@ -1737,6 +1820,7 @@ mod interface {
                                         if !selected {
                                             self.select(i, Modifiers::NONE)
                                         }
+                                        self.drag_icon = Some((e.clone(), ctx.input(|i| i.time)));
                                         b.dnd_set_drag_payload(self.selected_paths());
                                     }
                                     if e.dir
@@ -1814,7 +1898,11 @@ mod interface {
                             } else if self.query.is_empty() {
                                 "This folder is empty"
                             } else {
-                                "No matches"
+                                if s.catalog.building.load(Relaxed) {
+                                    "No matches yet"
+                                } else {
+                                    "No matches"
+                                }
                             },
                             FontId::proportional(16.),
                             c.muted,
@@ -1922,7 +2010,7 @@ mod interface {
                         }
                     }
                 }
-                ui.menu_button("New", |ui| self.new_entries(ui));
+                cascade(ui, "New", |ui, _| self.new_entries(ui));
                 if !one && choice(ui, "Bulk rename") {
                     self.ask(Dialog::Bulk, ps.clone())
                 }
@@ -2084,7 +2172,7 @@ mod interface {
                     self.info(e)
                 }
             }
-            ui.menu_button("More", |ui| {
+            cascade(ui, "More", |ui, room| {
                 if choice(ui, "History") {
                     self.processes = true
                 }
@@ -2148,7 +2236,7 @@ mod interface {
                             .add(Work::Merge(ps.clone()), dst.clone(), title(&dst))
                     }
                     if ps.len() == 1 && is_image(&ext(p)) {
-                        ui.menu_button("Convert", |ui| {
+                        let mut formats = |ui: &mut Ui| {
                             for format in ["png", "jpg", "bmp", "webp"] {
                                 if choice(ui, &format.to_uppercase()) {
                                     let dst = unique(&p.with_extension(format));
@@ -2156,7 +2244,13 @@ mod interface {
                                         .add(Work::Convert(p.clone()), dst.clone(), title(&dst))
                                 }
                             }
-                        });
+                        };
+                        if room {
+                            ui.menu_button("Convert", formats);
+                        } else {
+                            ui.label("Convert to");
+                            formats(ui);
+                        }
                     }
                 }
             });
@@ -2234,10 +2328,10 @@ mod interface {
                 ui.label("Theme");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ComboBox::from_id_salt("theme")
-                        .selected_text(THEMES[d.theme])
+                        .selected_text(THEMES[theme_index(d.theme)].1)
                         .show_ui(ui, |ui| {
-                            for (i, label) in THEMES.iter().enumerate() {
-                                ui.selectable_value(&mut d.theme, i, *label);
+                            for (i, label) in THEMES {
+                                ui.selectable_value(&mut d.theme, i, label);
                             }
                         });
                 });
@@ -2308,35 +2402,137 @@ mod interface {
                 });
             });
             ui.add_space(8.);
+            if PORTABLE.get().is_some() {
+                ui.label("Portable mode is active");
+                ui.small(data("").display().to_string());
+            } else {
+                check(ui, "Portable mode", &mut self.portable_requested);
+                if self.portable_requested {
+                    ui.small("Save and restart to keep settings, history and cache in NovaData beside the app. Existing history stays on this PC.");
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("Keep thumbnails on this PC");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     setting_checkbox(ui, &mut d.cache);
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Thumbnails and process history");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Clear cache").clicked() {
-                        s.thumbs.cache.clear();
-                        let p = data("thumbnails");
-                        if p.exists() {
-                            if let Err(e) = fs::remove_dir_all(p) {
-                                s.queue.message = e.to_string()
-                            }
-                        }
+                        self.confirm_cache = true;
                     }
                 });
             });
+            if self.confirm_cache {
+                ui.horizontal(|ui| {
+                    ui.label("Clear thumbnails and past processes?");
+                    if ui.button("Clear").clicked() {
+                        self.confirm_cache = false;
+                        self.settings_status = match s.clear_cache() {
+                            Ok(()) => "Cache and history cleared.".into(),
+                            Err(e) => e.to_string(),
+                        };
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_cache = false;
+                    }
+                });
+            }
+            if !self.settings_status.is_empty() {
+                ui.label(&self.settings_status);
+            }
+            ui.horizontal(|ui|{
+              ui.label("File names and paths");
+              ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
             if ui
                 .add_enabled(
                     !s.catalog.building.load(Relaxed),
                     Button::new("Rebuild search index"),
-                )
+                ).on_hover_text("Rescan file names and paths on local drives if search results are missing or outdated.")
                 .clicked()
             {
                 s.index();
                 s.version += 1;
             }
+              });
+            });
+        }
+        fn review_dialog(&mut self, ctx: &Context, s: &mut Shared, c: Ink) {
+            let Some(r) = self.review.as_mut() else {
+                self.dialog = None;
+                return;
+            };
+            let mut action = None;
+            let mut cancel = false;
+            let res=Modal::new(Id::new("review")).frame(Frame::popup(&ctx.style()).inner_margin(20).corner_radius(16).fill(c.paper)).show(ctx,|ui|{
+                ui.set_width(475.);
+                ui.spacing_mut().item_spacing.y=9.;
+                let count=r.conflicts.len();
+                let single=r.each || count==1 && !r.moving;
+                let heading=if single{format!("Name already in use  ·  {} of {count}",r.current+1)}else{format!("{count} name conflict{}",if count==1{""}else{"s"})};
+                ui.label(section_heading(ui,&heading,18.,c.text));
+                let item=&r.items[r.conflicts[r.current]];
+                ui.label(RichText::new(title(&item.to)).strong());
+                if single {
+                    ui.label(format!("Rename to “{}”",title(&unique(&item.to))));
+                }else{
+                    ui.label(format!("Destination  ·  {}",r.dest.display()));
+                    ui.label("Skip leaves conflicting items in place and transfers the rest.");
+                }
+                let eligible=if single {usize::from(item.stamp.is_some())}else{r.conflicts.iter().filter(|&&i|r.items[i].stamp.is_some()).count()};
+                if eligible>0 {ui.label("Rename other numbers the existing file. Replace sends it to Trash.");}
+                if eligible<if single{1}else{count}{
+                    ui.label("Folders, links and same-file conflicts cannot be replaced. Replace all skips them.");
+                }
+                ui.horizontal(|ui|{
+                    if ui.selectable_label(r.comparing,"Compare").clicked(){r.comparing = !r.comparing;}
+                    if !single && ui.button("Ask me for each").clicked(){r.each=true;r.current=0;}
+                });
+                if r.comparing{
+                    let ids=if single{&r.conflicts[r.current..=r.current]}else{&r.conflicts[..]};
+                    scrolling(ui,"compare-clashes").max_height(200.).show(ui,|ui|{
+                        for &index in ids{
+                            let pair=&r.items[index];
+                            ui.separator();
+                            for (which,path) in [("Incoming",&pair.from),("Existing",&pair.to)]{
+                                let details=match file_stamp(path) {
+                                    Some(FileStamp(len,t,_))=>format!("{}  ·  {}",bytes(len),stamp(t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())),
+                                    None if path.is_dir()=>"Folder".to_string(),
+                                    None=>"Link or unavailable".to_string(),
+                                };
+                                ui.horizontal(|ui|{ui.strong(which);ui.label(details);});
+                                ui.small(path.display().to_string());
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button(if single{"Rename"}else{"Keep both"}).clicked(){action=Some(Decision::Number)}
+                    if ui.add_enabled(eligible>0,Button::new("Rename other")).on_hover_text("Keep the incoming name and number the existing file. Protected conflicts are skipped.").clicked(){action=Some(Decision::RenameOther)}
+                    if ui.add_enabled(eligible>0,Button::new(RichText::new(if single{"Replace"}else{"Replace all"}).color(ui.visuals().error_fg_color))).clicked(){action=Some(Decision::Replace)}
+                    if ui.button("Skip").clicked(){action=Some(Decision::Skip)}
+                    cancel=ui.button("Cancel").clicked();
+                });
+            });
+            if cancel || res.should_close() {
+                self.dialog = None;
+                self.review = None;
+            } else if action.is_some_and(|d| r.choose(d)) {
+                self.dialog = None;
+                if let Some(plan) = self.review.take() {
+                    plan.queue(s);
+                }
+            }
         }
         fn modal(&mut self, ctx: &Context, s: &mut Shared, c: Ink) {
             let Some(d) = self.dialog.clone() else { return };
             use Dialog::*;
+            if d == Conflict {
+                return self.review_dialog(ctx, s, c);
+            }
             let (heading, ok) = match d {
                 #[cfg(any(windows, target_os = "linux"))]
                 Format(_, false) => ("Format drive?", "Continue"),
@@ -2357,6 +2553,7 @@ mod interface {
                 Settings => ("Settings", "Save"),
                 Download => ("Download from link", "Download"),
                 Rename => ("Rename", "Rename"),
+                RenameCollision(_) => ("Name already in use", "Rename"),
                 Folder => ("New folder", "Create"),
                 Text => ("New text document", "Create"),
                 Delete | Purge => ("Delete permanently?", "Delete"),
@@ -2369,14 +2566,17 @@ mod interface {
                 Server => ("Connect to server", "Connect"),
                 CopyTo => ("Copy to", "Copy"),
                 MoveTo => ("Move to", "Move"),
-                Conflict => ("Names already in use", "Keep both"),
+                Conflict => unreachable!(),
+                NewConflict(..) => ("Name already in use", "Rename"),
                 Notice => ("Nova", "Close"),
             };
             let mut apply = false;
+            let mut replace = false;
+            let mut keep = false;
             let mut cancel = false;
             let compact = matches!(d, Download | Server);
             let res = Modal::new(Id::new("form")).frame(Frame::popup(&ctx.style()).inner_margin(if compact {16} else {22}).corner_radius(16).fill(c.paper)).show(ctx, |ui| {
-            ui.set_width(if d==Readme{570.}else{432.});
+            ui.set_width(if d==Settings{444.}else if d==Readme{570.}else if matches!(d,RenameCollision(Some(_))|NewConflict(_,Some(_))){556.}else{432.});
             if !matches!(d,Settings|Readme|Notice|Properties|Delete|Purge|Empty|Clear|Conflict){form_fields(ui,c);}
             ui.spacing_mut().item_spacing.y = if compact {6.} else {10.};
             ui.label(section_heading(ui,heading,18.,c.text));
@@ -2397,7 +2597,16 @@ mod interface {
                     ui.label("This removes completed records. Files and active processes stay in place.");
                 }
                 ArchiveView => self.archive.draw(ui, s),
-                Readme=>readme(ui,c),Settings => {scrolling(ui,"settings").max_height((ctx.screen_rect().height()-165.).max(100.)).show(ui,|ui| self.settings(ui,s,c));},
+                Readme=>readme(ui,c),Settings => {
+                    // Let the scroll track use 12 points of the right margin without widening the form.
+                    let content = ui.available_rect_before_wrap();
+                    let track = content.with_max_x(content.right()+12.);
+                    let mut pane = ui.new_child(UiBuilder::new().max_rect(track));
+                    let area = scrolling(&mut pane,"settings").auto_shrink([false,true])
+                        .max_height((ctx.screen_rect().height()-165.).max(100.))
+                        .show(&mut pane,|ui| {ui.set_width(421.);self.settings(ui,s,c)});
+                    ui.allocate_space(vec2(content.width(),area.inner_rect.height()));
+                },
                 Bulk => {
                     field(ui, "Base name", &mut self.input);
                     ui.label("Files are numbered in the current sort order.");
@@ -2419,8 +2628,16 @@ mod interface {
                 }
                 Download => {
                     field(ui, "URL", &mut self.input);
-                    field(ui, "File name (leave blank for default)", &mut self.download_name);
+                    field(ui, "File name", &mut self.download_name);
                     field(ui, "Destination path", &mut self.extra);
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Suggestions");
+                        for (label,path) in suggested_dirs(&self.input,&self.download_name){
+                            if ui.selectable_label(Path::new(&self.extra)==path,label).on_hover_text(path.display().to_string()).clicked(){
+                                self.extra=path.display().to_string();self.download_error.clear();
+                            }
+                        }
+                    });
                     if !self.download_error.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&self.download_error);}
                 }
                 Rename | Folder | Text => {
@@ -2476,8 +2693,22 @@ if ui.selectable_label(Path::new(&self.input)==path,label).clicked(){self.input=
 });
 },
 Server => field(ui,if cfg!(target_os="linux"){"sftp://user@host/path, smb://host/share or folder"}else{r"Shared folder path, e.g. \\OfficePC\Shared"},&mut self.input),
-                Conflict => {
-                    ui.label("Keep both adds a number to each conflicting name. Existing files stay intact.");
+                RenameCollision(stamps) => {
+                    ui.label(format!("“{}” already exists in this folder.",title(&self.paths[1])));
+                    ui.label(format!("Rename to “{}”",title(&unique(&self.paths[1]))));
+                    if stamps.is_some(){
+                        ui.label("Rename other numbers the existing file. Replace sends it to Trash.");
+                    } else {
+                        ui.label("Only regular files can be replaced. Folders and links stay intact.");
+                    }
+                }
+                Conflict=>unreachable!(),
+                NewConflict(_,expected)=>{
+                    let dst=&self.paths[0];
+                    ui.label(format!("“{}” already exists.",title(dst)));
+                    ui.label(format!("Rename to “{}”",title(&unique(dst))));
+                    if expected.is_some(){ui.label("Rename other numbers the existing file. Replace sends it to Trash.");}
+                    else{ui.label("Folders, active downloads and links cannot be replaced.");}
                 }
                 Notice => {
                     scrolling(ui,"notice").max_height(300.).show(ui, |ui| ui.label(&self.notice));
@@ -2491,7 +2722,11 @@ Server => field(ui,if cfg!(target_os="linux"){"sftp://user@host/path, smb://host
             ui.allocate_ui_with_layout(vec2(ui.available_width(), ACTION_SIZE.y), Layout::right_to_left(Align::Center), |ui| {
                 apply = pill(ui, ok, c).clicked();
                 if ok != "Close" {
-                    cancel = ui.add(Button::new("Cancel").min_size(ACTION_SIZE).corner_radius(20)).clicked()
+                    cancel = ui.add(Button::new("Cancel").min_size(ACTION_SIZE).corner_radius(20)).clicked();
+                    if matches!(d,RenameCollision(Some(_))|NewConflict(_,Some(_))) {
+                        keep=ui.add(Button::new("Rename other").min_size(ACTION_SIZE).corner_radius(20)).clicked();
+                        replace=ui.add(Button::new(RichText::new("Replace").color(ui.visuals().error_fg_color)).min_size(ACTION_SIZE).corner_radius(20)).clicked();
+                    }
                 }
             });
         });
@@ -2504,11 +2739,52 @@ Server => field(ui,if cfg!(target_os="linux"){"sftp://user@host/path, smb://host
                     zeroize::Zeroize::zeroize(&mut self.input)
                 }
                 self.dialog = None
+            } else if replace || keep {
+                self.dialog = None;
+                if let NewConflict(download, Some(expected)) = d {
+                    let p = self.paths[0].clone();
+                    if download {
+                        if s.queue.jobs.iter().any(|j| j.path == p) {
+                            self.info("This file is already in the queue.")
+                        } else {
+                            s.queue.add(
+                                Work::ReplaceDownload(self.input.clone(), expected, keep),
+                                p.clone(),
+                                title(&p),
+                            );
+                        }
+                    } else {
+                        match replace_file(&p, expected, keep, || {
+                            File::create_new(&p)?;
+                            Ok(())
+                        }) {
+                            Ok(backup) => {
+                                s.queue.changed("Create", p);
+                                if let Some(b) = backup {
+                                    self.info(format!("Previous file preserved at {}", b.display()))
+                                }
+                            }
+                            Err(e) => self.info(e),
+                        }
+                    }
+                } else if let RenameCollision(Some(stamps)) = d {
+                    if let Err(e) = self.replace_rename(s, stamps, keep) {
+                        self.info(e)
+                    }
+                }
             } else if apply
                 || (allow_enter
                     && !matches!(
                         d,
-                        Delete | Purge | Empty | Clear | Conflict | Settings | Properties
+                        Delete
+                            | Purge
+                            | Empty
+                            | Clear
+                            | Conflict
+                            | NewConflict(..)
+                            | RenameCollision(_)
+                            | Settings
+                            | Properties
                     )
                     && ctx.input(|i| i.key_pressed(Key::Enter)))
             {
@@ -3245,6 +3521,104 @@ Server => field(ui,if cfg!(target_os="linux"){"sftp://user@host/path, smb://host
                 s.clipboard(ps, cut || pressed(Key::X))
             }
         }
+        // The preview only paints. Drop targets still receive the actual pointer.
+        fn drag_card(&mut self, ctx: &Context, s: &mut Shared, c: Ink) {
+            let Some((entry, started)) = &self.drag_icon else {
+                return;
+            };
+            let Some(paths) = DragAndDrop::payload::<Vec<PathBuf>>(ctx)
+                .filter(|v| !v.is_empty() && ctx.input(|i| i.pointer.primary_down()))
+            else {
+                self.drag_icon = None;
+                return;
+            };
+            let Some(pos) = ctx.pointer_hover_pos() else {
+                return;
+            };
+            let (now, copy) = ctx.input(|i| (i.time, i.modifiers.ctrl));
+            let t = (((now - *started) / 0.11) as f32).clamp(0., 1.);
+            let lift = 1. - (1. - t).powi(3);
+            if t < 1. {
+                ctx.request_repaint()
+            }
+            let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("file-drag-card")));
+            let count = paths.len();
+            let label = if count == 1 {
+                entry.name.clone()
+            } else {
+                format!("{count} items")
+            };
+            let font = FontId::proportional(15.);
+            let w = p
+                .layout_no_wrap(label.clone(), font, c.text)
+                .size()
+                .x
+                .clamp(68., 186.);
+            let size = vec2(w + 76., 58.);
+            let screen = ctx.screen_rect().shrink(14.);
+            let pane = self.preview.pane.as_ref().map(|v| v.rect);
+            let mut origin = pos + vec2(16., 18.);
+            // Prefer a free quadrant. Keep the spring-loaded folder list readable.
+            for x in [pos.x + 16., pos.x - size.x - 16.] {
+                let y = if pos.y + 18. + size.y > screen.bottom() {
+                    pos.y - size.y - 18.
+                } else {
+                    pos.y + 18.
+                };
+                let rect = Rect::from_min_size(pos2(x, y), size);
+                if screen.contains_rect(rect) && !pane.is_some_and(|r| r.intersects(rect)) {
+                    origin = rect.min;
+                    break;
+                }
+            }
+            if let Some(r) = pane {
+                if r.intersects(Rect::from_min_size(origin, size)) {
+                    origin.x = if r.left() - size.x - 12. >= screen.left() {
+                        r.left() - size.x - 12.
+                    } else {
+                        r.right() + 12.
+                    };
+                }
+            }
+            let rect = Rect::from_min_size(origin.max(screen.min).min(screen.max - size), size);
+            let border = Stroke::new(1_f32, c.muted.gamma_multiply(0.5));
+            for n in (1..count.min(3)).rev() {
+                let offset = n as f32 * 4. * lift;
+                p.rect(
+                    rect.translate(vec2(offset, -offset)),
+                    10,
+                    c.sel,
+                    border,
+                    StrokeKind::Inside,
+                );
+            }
+            p.rect(
+                rect,
+                10,
+                c.paper,
+                Stroke::new(1.5_f32, c.accent),
+                StrokeKind::Inside,
+            );
+            let icon = Rect::from_center_size(
+                rect.left_center() + vec2(30., 0.),
+                Vec2::splat(32. + 10. * lift),
+            );
+            draw_file(&p, icon, entry, c, s.thumbs.get(entry, s.prefs.cache));
+            let mut title = rect.shrink2(vec2(0., 6.));
+            title.min.x += 58.;
+            title.max.x -= 12.;
+            if copy {
+                title.max.y = rect.center().y + 2.;
+                p.text(
+                    pos2(title.left(), title.bottom()),
+                    Align2::LEFT_TOP,
+                    "Copy",
+                    FontId::proportional(12.),
+                    c.accent,
+                );
+            }
+            text(&p, title, &label, 15., c.text, false);
+        }
         pub(super) fn frame(&mut self, ctx: &Context, s: &mut Shared) {
             self.tick(s);
             self.keys(ctx, s);
@@ -3254,6 +3628,7 @@ Server => field(ui,if cfg!(target_os="linux"){"sftp://user@host/path, smb://host
             self.files(ctx, s, c);
             self.strip(ctx, s, c);
             self.modal(ctx, s, c);
+            self.drag_card(ctx, s, c);
             ctx.memory_mut(|m| m.surrender_focus(Id::new("cycle-files")));
             ctx.request_repaint_after(Duration::from_millis(
                 if self.searching || !s.queue.jobs.is_empty() || self.pending.is_some() {
@@ -3307,6 +3682,8 @@ struct Prefs {
     sort: usize,
     desc: bool,
 }
+// Append theme IDs so saved choices retain their original colors.
+const NOVA_THEME: usize = 6;
 impl Prefs {
     fn arrow_down(&self) -> bool {
         self.desc ^ matches!(self.sort, 1 | 3)
@@ -3315,7 +3692,7 @@ impl Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            theme: 4,
+            theme: NOVA_THEME,
             grid: 100.,
             row_zoom: 100.,
             hidden: false,
@@ -3403,7 +3780,7 @@ impl Entry {
     fn matches(&self, q: &str) -> bool {
         let e = self.extension();
         q.split_whitespace().all(|s| match s {
-            "images" | "photos" => is_image(e),
+            "images" | "photos" => !self.dir && is_photo(e),
             "videos" => ["mp4", "mkv", "mov", "avi", "webm"].contains(&e),
             "music" | "audio" => ["mp3", "wav", "ogg", "flac", "m4a"].contains(&e),
             "documents" => ["pdf", "txt", "doc", "docx", "odt", "rtf", "md", "xlsx"].contains(&e),
@@ -3432,6 +3809,38 @@ impl Entry {
             _ => search_word(&self.path, &self.key, s),
         })
     }
+}
+// A trailing comma qualifier scopes any filter without reserving the filename "here".
+fn search_scope(q: &str) -> (&str, bool) {
+    if let Some((filter, scope)) = q.rsplit_once(',') {
+        if scope.trim().eq_ignore_ascii_case("here") && !filter.trim().is_empty() {
+            return (filter.trim(), true);
+        }
+    }
+    (q, false)
+}
+fn is_photo(e: &str) -> bool {
+    is_image(e)
+        || matches!(
+            e,
+            "heic"
+                | "heif"
+                | "avif"
+                | "tif"
+                | "tiff"
+                | "svg"
+                | "jxl"
+                | "jfif"
+                | "dng"
+                | "raw"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "arw"
+                | "raf"
+                | "rw2"
+                | "orf"
+        )
 }
 fn is_image(e: &str) -> bool {
     ["jpg", "jpeg", "png", "bmp", "gif", "webp"].contains(&e)
@@ -3545,6 +3954,7 @@ enum Scan {
     Error(String),
     Results(Vec<Entry>),
     Bin(Vec<trash::TrashItem>),
+    CaughtUp,
     Done,
 }
 // Limit recursive scans even when many tree branches are restored together.
@@ -3652,7 +4062,9 @@ mod file_ops {
             }
             safety::staged_tree(dst, m, |tmp| copy_contents(src, tmp, m))?;
         } else {
-            staged(dst, |f, _| {
+            staged(dst, |f, _temp| {
+                #[cfg(windows)]
+                windows_zone::write(_temp, &windows_zone::read(src)?)?;
                 #[cfg(target_os = "linux")]
                 let input = {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -3767,6 +4179,9 @@ mod file_ops {
             entries.push(rel);
         }
         m.total.store(total, Relaxed);
+        check_space(dst.parent().ok_or("Missing destination")?, total)?;
+        #[cfg(windows)]
+        let zone = windows_zone::read(src)?;
         safety::staged_tree(dst, m, |dst| {
             for (i, rel) in entries.iter().enumerate() {
                 m.check()?;
@@ -3779,13 +4194,15 @@ mod file_ops {
                     let size = f.size();
                     if pump(
                         f.take(size.saturating_add(1)),
-                        File::create_new(path)?,
+                        File::create_new(&path)?,
                         m,
                         None,
                     )? != size
                     {
                         return Err("Bad archive length".into());
                     }
+                    #[cfg(windows)]
+                    windows_zone::write(&path, &zone)?;
                 }
             }
             Ok(())
@@ -3846,7 +4263,8 @@ mod file_ops {
         })
     }
     pub(super) fn bulk_plan(ps: &[PathBuf], base: &str) -> Res<Moves> {
-        let mut plan = Vec::new();
+        let mut plan = Vec::with_capacity(ps.len());
+        let selected: HashSet<&Path> = ps.iter().map(PathBuf::as_path).collect();
         if base.trim().is_empty() {
             return Err("Enter a base name".into());
         }
@@ -3862,7 +4280,7 @@ mod file_ops {
                 p.parent().ok_or("Cannot rename a drive")?,
                 &format!("{base} {:02}{suffix}", i + 1),
             )?;
-            if new.try_exists()? || ps.iter().any(|q| q != p && p.starts_with(q)) {
+            if new.try_exists()? || p.ancestors().skip(1).any(|q| selected.contains(q)) {
                 return Err(
                     "Rename conflict. Choose a new base name and avoid nested selections.".into(),
                 );
@@ -3966,11 +4384,14 @@ fn thumbnail(k: &ThumbKey, store: bool) -> Option<ColorImage> {
         let img = reader.decode().ok()?.thumbnail(160, 160);
         if let Some(path) = path {
             let _ = fs::create_dir_all(path.parent()?);
-            let _ = img.save(&path);
+            let _ = staged(&path, |mut f, _| {
+                img.write_to(&mut f, image::ImageFormat::Png)?;
+                Ok(())
+            });
         }
         img
     };
-    let img = im.to_rgba8();
+    let img = im.into_rgba8();
     Some(ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize],
         img.as_raw(),
@@ -4224,6 +4645,10 @@ impl Catalog {
             let mut seen = HashSet::new();
             let mut batch = vec![];
             let mut last = Instant::now();
+            let (query, here) = search_scope(&query);
+            let pictures_only = query
+                .split_whitespace()
+                .any(|w| matches!(w, "images" | "photos"));
             let words: Vec<_> = query
                 .split_whitespace()
                 .filter(|s| {
@@ -4252,6 +4677,20 @@ impl Catalog {
                     if tx.send(Scan::Results(std::mem::take(batch))).is_err() {
                         return false;
                     }
+                }
+                if pictures_only
+                    && !p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                        let mut b = [0u8; 4];
+                        if x.len() > 4 || !x.is_ascii() {
+                            return false;
+                        }
+                        let ext = &mut b[..x.len()];
+                        ext.copy_from_slice(x.as_bytes());
+                        ext.make_ascii_lowercase();
+                        is_photo(std::str::from_utf8(ext).unwrap_or_default())
+                    })
+                {
+                    return true;
                 }
                 if !words.is_empty() {
                     let raw = p.file_name().unwrap_or_default().to_string_lossy();
@@ -4291,7 +4730,7 @@ impl Catalog {
                     return true;
                 }
                 let e = Entry::from_meta(p.to_owned(), metadata);
-                if e.matches(&query) {
+                if e.matches(query) {
                     if indexed {
                         seen.insert(p.to_owned());
                     }
@@ -4314,6 +4753,10 @@ impl Catalog {
             if !batch.is_empty() && tx.send(Scan::Results(std::mem::take(&mut batch))).is_err() {
                 return;
             }
+            if here {
+                let _ = tx.send(Scan::Done);
+                return;
+            }
             let cached = cat.cached.lock().unwrap().clone();
             for paths in cached {
                 for p in paths.iter() {
@@ -4326,6 +4769,7 @@ impl Catalog {
                 return;
             }
             let mut page = 0;
+            let mut caught_up = false;
             loop {
                 if stop.load(Relaxed) {
                     return;
@@ -4347,6 +4791,14 @@ impl Catalog {
                     }
                     if !building {
                         break;
+                    }
+                    // The query has consumed all available pages. Future index pages
+                    // still stream results, but no longer keep the foreground spinner alive.
+                    if !caught_up {
+                        if tx.send(Scan::CaughtUp).is_err() {
+                            return;
+                        }
+                        caught_up = true;
                     }
                     thread::sleep(Duration::from_millis(35));
                 }
@@ -4551,6 +5003,15 @@ struct Shared {
     version: u64,
 }
 impl Shared {
+    fn clear_cache(&mut self) -> Res {
+        self.queue.clear_history()?;
+        self.thumbs.cache.clear();
+        let p = data("thumbnails");
+        if p.try_exists()? {
+            fs::remove_dir_all(p)?
+        }
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     fn desktop_task(&mut self, mode: &'static str, path: PathBuf) -> Res {
         if self.desktop.is_some() {
@@ -4660,7 +5121,7 @@ impl Shared {
         };
         prefs.cap = prefs.cap.min(10000);
         prefs.view = prefs.view.min(2);
-        prefs.theme = prefs.theme.min(5);
+        prefs.theme = interface::saved_theme(prefs.theme);
         prefs.sort = prefs.sort.min(3);
         prefs.grid = prefs.grid.clamp(60., 180.);
         prefs.row_zoom = prefs.row_zoom.clamp(80., 150.);
@@ -4745,11 +5206,391 @@ impl Shared {
         }
     }
 }
+// 03a  Transfer decisions. Only approved paths may be replaced.
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+    Number,
+    RenameOther,
+    Replace,
+    Skip,
+}
+#[derive(Clone)]
+struct Clash {
+    from: PathBuf,
+    to: PathBuf,
+    stamp: Option<[FileStamp; 2]>,
+    decision: Decision,
+}
+struct Review {
+    dest: PathBuf,
+    moving: bool,
+    items: Vec<Clash>,
+    conflicts: Vec<usize>,
+    current: usize,
+    each: bool,
+    comparing: bool,
+}
+fn occupied(p: &Path) -> bool {
+    !matches!(p.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+impl Review {
+    fn new(paths: Vec<PathBuf>, dest: PathBuf, moving: bool) -> Self {
+        let mut items = vec![];
+        let mut conflicts = vec![];
+        let mut seen = HashSet::new();
+        for from in paths {
+            let to = dest.join(from.file_name().unwrap_or_default());
+            let repeated = !seen.insert(to.clone());
+            let stamp = if repeated || occupied(&to) {
+                conflicts.push(items.len());
+                if repeated {
+                    None
+                } else {
+                    regular_pair(&from, &to)
+                }
+            } else {
+                None
+            };
+            items.push(Clash {
+                from,
+                to,
+                stamp,
+                decision: Decision::Number,
+            });
+        }
+        Self {
+            dest,
+            moving,
+            items,
+            conflicts,
+            current: 0,
+            each: false,
+            comparing: false,
+        }
+    }
+    fn choose(&mut self, d: Decision) -> bool {
+        let set = |item: &mut Clash| {
+            item.decision =
+                if matches!(d, Decision::Replace | Decision::RenameOther) && item.stamp.is_none() {
+                    Decision::Skip
+                } else {
+                    d
+                };
+        };
+        if self.each {
+            set(&mut self.items[self.conflicts[self.current]]);
+            self.current += 1;
+            self.comparing = false;
+            self.current == self.conflicts.len()
+        } else {
+            for i in &self.conflicts {
+                set(&mut self.items[*i]);
+            }
+            true
+        }
+    }
+    fn queue(mut self, s: &mut Shared) {
+        self.items.retain(|item| item.decision != Decision::Skip);
+        if self.items.is_empty() {
+            return;
+        }
+        let name = if self.items.len() == 1 {
+            title(&self.items[0].from)
+        } else {
+            format!("{} items", self.items.len())
+        };
+        s.queue
+            .add(Work::Reviewed(self.items, self.moving), self.dest, name);
+    }
+}
+
+// Do not touch an existing file until its replacement is ready. If Trash fails,
+// preserve the numbered backup. Never remove a path after a failed commit.
+fn replace_file(
+    dst: &Path,
+    expected: FileStamp,
+    keep: bool,
+    commit: impl FnOnce() -> Res,
+) -> Res<Option<PathBuf>> {
+    if file_stamp(dst) != Some(expected) {
+        return Err(format!("{} changed. Please compare again.", dst.display()).into());
+    }
+    let backup = unique(dst);
+    rename(dst, &backup)?;
+    let result = if file_stamp(&backup) != Some(expected) {
+        Err("File changed during replacement.".into())
+    } else {
+        commit()
+    };
+    if let Err(e) = result {
+        if rename(&backup, dst).is_err() {
+            return Err(format!("Previous file preserved at {}. {e}", backup.display()).into());
+        }
+        return Err(e);
+    }
+    if keep {
+        return Ok(None);
+    }
+    if file_stamp(&backup) != Some(expected) || trash::delete(&backup).is_err() {
+        return Ok(Some(backup));
+    }
+    Ok(None)
+}
+fn replace_ready(ready: &Path, dst: &Path, stamp: FileStamp, keep: bool) -> Res<Option<PathBuf>> {
+    let result = replace_file(dst, stamp, keep, || rename(ready, dst));
+    result.map_err(|e| format!("{e} Incoming file saved at {}.", ready.display()).into())
+}
+fn reviewed(items: &[Clash], moving: bool, m: &Meter) -> Res<(String, Moves)> {
+    let mut moves = vec![];
+    let mut note = String::new();
+    let mut failed = 0;
+    for x in items {
+        m.check()?;
+        if x.decision == Decision::Skip {
+            continue;
+        }
+        let mut operation = || -> Res<Option<PathBuf>> {
+            let src = &x.from;
+            let dst = &x.to;
+            let keep = x.decision == Decision::RenameOther;
+            if keep || x.decision == Decision::Replace {
+                let expected = x.stamp.ok_or("Cannot replace this item")?;
+                if regular_pair(src, dst) != Some(expected) {
+                    return Err("Files changed after comparison.".into());
+                }
+                let backup = if moving {
+                    replace_file(dst, expected[1], keep, || {
+                        if file_stamp(src) != Some(expected[0]) {
+                            return Err("Source changed.".into());
+                        }
+                        relocate(src, dst, m)
+                    })?
+                } else {
+                    let ready = unique(&dst.with_file_name(format!(
+                        ".nova-incoming-{}-{}",
+                        std::process::id(),
+                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                    )));
+                    copy_item(src, &ready, m)?;
+                    if file_stamp(src) != Some(expected[0]) {
+                        return Err(format!("Source changed. Check {}.", ready.display()).into());
+                    }
+                    replace_ready(&ready, dst, expected[1], keep)?
+                };
+                if moving {
+                    moves.push((src.clone(), dst.clone()));
+                }
+                Ok(backup)
+            } else {
+                let to = unique(dst);
+                if moving {
+                    relocate(src, &to, m)?;
+                    moves.push((src.clone(), to));
+                } else {
+                    copy_item(src, &to, m)?;
+                }
+                Ok(None)
+            }
+        };
+        match operation() {
+            Ok(Some(p)) => note += &format!("Previous file kept at {}.\n", p.display()),
+            Ok(None) => {}
+            Err(e) => {
+                failed += 1;
+                note += &format!("{} · {e}\n", x.from.display());
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} transfer(s) failed. {note}").into());
+    }
+    Ok((note, moves))
+}
+
+// Portable state is bound to the original AppImage or EXE, never the temporary mount.
+fn portable_folder() -> Res<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(path.with_file_name("NovaData"));
+    }
+    Ok(std::env::current_exe()?.with_file_name("NovaData"))
+}
+static PORTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+fn enable_portable(prefs: &Prefs) -> Res {
+    let root = portable_folder()?;
+    if root.exists() {
+        return Err("NovaData already exists. Restart Nova to use it.".into());
+    }
+    fs::create_dir(&root)?;
+    let mut created = false;
+    let result = (|| -> Res {
+        let mut out = File::create_new(root.join("settings.json"))?;
+        created = true;
+        out.write_all(&serde_json::to_vec(prefs)?)?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if created {
+            let _ = fs::remove_file(root.join("settings.json"));
+        }
+        let _ = fs::remove_dir(root);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn free_space(dir: &Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(dir).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<_> = dir.as_os_str().encode_wide().collect();
+    if !wide.ends_with(&[92]) {
+        wide.push(92)
+    }
+    wide.push(0);
+    let mut bytes = 0u64;
+    // SAFETY: the name is terminated, output is writable, and the other outputs are optional.
+    (unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } != 0)
+        .then_some(bytes)
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+fn check_capacity(available: Option<u64>, need: u64, dir: &Path) -> Res {
+    if let Some(free) = available.filter(|n| *n < need) {
+        return Err(format!("Low disk space on {}. Need {} but only {} is available. Free space or choose another location.",dir.display(),interface::bytes(need),interface::bytes(free)).into());
+    }
+    Ok(())
+}
+fn check_space(dir: &Path, need: u64) -> Res {
+    if need > 0 {
+        check_capacity(free_space(dir), need, dir)?
+    }
+    Ok(())
+}
+fn check_transfer_space<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+    dir: &Path,
+    moving: bool,
+    m: &Meter,
+) -> Res {
+    let mut size = 0u64;
+    for path in paths {
+        if moving {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if path.symlink_metadata()?.dev() == dir.metadata()?.dev() {
+                    continue;
+                }
+            }
+            #[cfg(windows)]
+            if path.components().next() == dir.components().next() {
+                continue;
+            }
+        }
+        for entry in WalkDir::new(path).follow_root_links(false) {
+            m.check()?;
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                size = size.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    check_space(dir, size)
+}
+
+fn suggested_dirs(link: &str, name: &str) -> Vec<(&'static str, PathBuf)> {
+    let inferred = if name.trim().is_empty() {
+        reqwest::Url::parse(link.trim())
+            .ok()
+            .and_then(|u| {
+                u.path_segments()?.next_back().map(|v| {
+                    percent_encoding::percent_decode_str(v)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        name.trim().to_owned()
+    };
+    let default = dirs::download_dir().unwrap_or_else(|| home().join("Downloads"));
+    let category = match ext(Path::new(&inferred)).as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "heic" => Some((
+            "Photos",
+            dirs::picture_dir().unwrap_or_else(|| home().join("Pictures")),
+        )),
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" => Some((
+            "Music",
+            dirs::audio_dir().unwrap_or_else(|| home().join("Music")),
+        )),
+        "mp4" | "webm" | "avi" | "mkv" | "mov" => Some((
+            "Videos",
+            dirs::video_dir().unwrap_or_else(|| home().join("Videos")),
+        )),
+        "pdf" | "txt" | "doc" | "docx" | "xls" | "xlsx" | "csv" | "pptx" | "odt" | "epub" => {
+            Some((
+                "Documents",
+                dirs::document_dir().unwrap_or_else(|| home().join("Documents")),
+            ))
+        }
+        _ => None,
+    };
+    category
+        .into_iter()
+        .chain([("Downloads", default)])
+        .collect()
+}
+
 // ── Window navigation. Each window owns its location and selection only. ───
 #[derive(Clone, PartialEq)]
 enum Place {
     Dir(PathBuf),
     Trash,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp(u64, SystemTime, Option<SystemTime>);
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || regular(path).is_err() {
+        return None;
+    }
+    Some(FileStamp(
+        meta.len(),
+        meta.modified().ok()?,
+        meta.created().ok(),
+    ))
+}
+fn regular_pair(a: &Path, b: &Path) -> Option<[FileStamp; 2]> {
+    if a.canonicalize().ok()? == b.canonicalize().ok()? {
+        return None;
+    }
+    Some([file_stamp(a)?, file_stamp(b)?])
 }
 #[derive(Clone, PartialEq)]
 enum Dialog {
@@ -4765,6 +5606,7 @@ enum Dialog {
     Settings,
     Download,
     Rename,
+    RenameCollision(Option<[FileStamp; 2]>),
     Folder,
     Text,
     Delete,
@@ -4778,6 +5620,7 @@ enum Dialog {
     MoveTo,
     Notice,
     Conflict,
+    NewConflict(bool, Option<FileStamp>),
 }
 // A spring-loaded destination is separate from navigation history and selection.
 #[derive(Default)]
@@ -4834,6 +5677,10 @@ impl PreviewPane {
 }
 
 struct Browser {
+    review: Option<Review>,
+    portable_requested: bool,
+    confirm_cache: bool,
+    settings_status: String,
     preview: DropPreview,
     archive: Archive,
     dir: PathBuf,
@@ -4879,6 +5726,7 @@ struct Browser {
     paths: Vec<PathBuf>,
     level: i64,
     processes: bool,
+    drag_icon: Option<(Entry, f64)>,
     drag: Option<Pos2>,
     drag_set: HashSet<PathBuf>,
     queue_drag: Option<u64>,
@@ -4893,6 +5741,10 @@ impl Browser {
     fn new(dir: PathBuf, s: &Shared) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut b = Self {
+            review: None,
+            portable_requested: false,
+            confirm_cache: false,
+            settings_status: String::new(),
             archive: Archive::default(),
             dir: dir.clone(),
             history: vec![Place::Dir(dir)],
@@ -4937,6 +5789,7 @@ impl Browser {
             paths: vec![],
             level: 6,
             processes: false,
+            drag_icon: None,
             drag: None,
             drag_set: HashSet::new(),
             preview: DropPreview::default(),
@@ -4967,7 +5820,7 @@ impl Browser {
         } else if !self.query.trim().is_empty() {
             self.searching = true;
             self.rows.clear();
-            if s.catalog.needs_refresh() {
+            if !search_scope(&self.query).1 && s.catalog.needs_refresh() {
                 s.index()
             }
             s.catalog.search(
@@ -5001,9 +5854,18 @@ impl Browser {
             // Stable partition preserves the chosen order within each scope.
             if !self.trash {
                 let q = self.query.trim().trim_matches('"').to_lowercase();
-                let relevance = if self.manual_search_sort { "" } else { &q };
-                self.rows
-                    .sort_by_key(|e| search_rank(e, &self.dir, relevance));
+                let relevance = if self.manual_search_sort {
+                    ""
+                } else {
+                    search_scope(&q).0
+                };
+                if self.rows.len() > 1024 {
+                    self.rows
+                        .sort_by_cached_key(|e| search_rank(e, &self.dir, relevance));
+                } else {
+                    self.rows
+                        .sort_by_key(|e| search_rank(e, &self.dir, relevance));
+                }
             }
         } else {
             self.rows.clear();
@@ -5067,7 +5929,7 @@ impl Browser {
                     self.rows.append(&mut r);
                     dirty = true
                 }
-                Scan::Done => self.searching = false,
+                Scan::CaughtUp | Scan::Done => self.searching = false,
                 Scan::Error(e) => {
                     self.notice = e;
                     self.dialog = Some(Dialog::Notice);
@@ -5318,13 +6180,21 @@ impl Browser {
         {
             return self.info("Choose a different destination outside the selection.");
         }
-        if paths.iter().any(|p| dest.join(title(p)).exists()) {
-            self.ask(Dialog::Conflict, paths);
-            self.input = dest.display().to_string();
-            self.extra = if moving { "move" } else { "copy" }.into();
+        if paths.iter().any(|p| p.file_name().is_none()) {
+            return self.info("Cannot transfer a filesystem root.");
+        }
+        let plan = Review::new(paths, dest, moving);
+        if !plan.conflicts.is_empty() {
+            self.review = Some(plan);
+            self.dialog = Some(Dialog::Conflict);
             return;
         }
-        Self::send(s, paths, dest, moving)
+        Self::send(
+            s,
+            plan.items.into_iter().map(|i| i.from).collect(),
+            plan.dest,
+            moving,
+        )
     }
     fn send(s: &mut Shared, paths: Vec<PathBuf>, dest: PathBuf, moving: bool) {
         let label = if paths.len() == 1 {
@@ -5358,6 +6228,31 @@ impl Browser {
             .collect()
     }
 
+    // Preserve both files until the incoming name has been committed.
+    fn replace_rename(&mut self, s: &mut Shared, expected: [FileStamp; 2], keep: bool) -> Res {
+        let src = &self.paths[0];
+        let dst = &self.paths[1];
+        if regular_pair(src, dst) != Some(expected) {
+            return Err("Files changed. Please rename again.".into());
+        }
+        let backup = replace_file(dst, expected[1], keep, || {
+            if file_stamp(src) != Some(expected[0]) {
+                return Err("Source changed during rename.".into());
+            }
+            rename(src, dst)
+        })?;
+        s.queue.remember(vec![(src.clone(), dst.clone())]);
+        s.queue
+            .changed(if keep { "Rename other" } else { "Replace" }, dst.clone());
+        if let Some(backup) = backup {
+            return Err(format!(
+                "Renamed successfully. Could not trash the previous file. Check {}.",
+                backup.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
     // Dispatch validated dialog actions here. Form layout belongs in interface.
     fn submit(&mut self, d: Dialog, s: &mut Shared, ctx: &Context) -> Res {
         use Dialog::*;
@@ -5388,11 +6283,7 @@ impl Browser {
                     result?;
                 }
             }
-            Clear => {
-                s.queue.past.clear();
-                s.queue.retry.clear();
-                save("history.json", &s.queue.past)?
-            }
+            Clear => s.queue.clear_history()?,
             Bulk => {
                 let plan = bulk_plan(&ps, name)?;
                 bulk_apply(&plan)?;
@@ -5418,6 +6309,11 @@ impl Browser {
                 )
             }
             Settings => {
+                if self.portable_requested && PORTABLE.get().is_none() {
+                    enable_portable(&self.draft)?;
+                    self.portable_requested = false;
+                    self.info("Portable mode is ready. Restart Nova to switch to NovaData.");
+                }
                 #[cfg(any(windows, target_os = "linux"))]
                 if let Some((before, want)) = self.folder_default {
                     if before != want {
@@ -5433,13 +6329,34 @@ impl Browser {
                 s.save()
             }
             Download => {
-                s.queue
-                    .direct_download(name, &self.download_name, Path::new(self.extra.trim()))?;
+                let folder = Path::new(self.extra.trim());
+                let path = requested_download(name, &self.download_name, folder)?;
+                if occupied(&path) {
+                    let stamp = if s.queue.jobs.iter().any(|j| j.path == path) {
+                        None
+                    } else {
+                        file_stamp(&path)
+                    };
+                    self.paths = vec![path];
+                    self.input = name.to_owned();
+                    self.dialog = Some(NewConflict(true, stamp));
+                } else {
+                    s.queue.queue_destination(name.to_owned(), &path)?
+                }
             }
-            Rename => {
+            Rename | RenameCollision(_) => {
                 let p = &ps[0];
-                let q = local_child(p.parent().ok_or("No parent folder")?, name)?;
+                let q = if d == Rename {
+                    local_child(p.parent().ok_or("No parent folder")?, name)?
+                } else {
+                    unique(&ps[1])
+                };
                 if p != &q {
+                    if d == Rename && (q.try_exists()? || q.is_symlink()) {
+                        let stamps = regular_pair(p, &q);
+                        self.ask(RenameCollision(stamps), vec![p.clone(), q]);
+                        return Ok(());
+                    }
                     rename(p, &q)?;
                     s.queue.remember(vec![(p.clone(), q.clone())]);
                     s.queue.changed("Rename", q)
@@ -5447,6 +6364,15 @@ impl Browser {
             }
             Folder | Text => {
                 let p = local_child(&self.dir, name)?;
+                if occupied(&p) {
+                    self.extra = if d == Folder { "folder" } else { "text" }.into();
+                    self.dialog = Some(NewConflict(
+                        false,
+                        if d == Text { file_stamp(&p) } else { None },
+                    ));
+                    self.paths = vec![p];
+                    return Ok(());
+                }
                 if d == Folder {
                     fs::create_dir(&p)?
                 } else {
@@ -5511,7 +6437,20 @@ impl Browser {
                 self.visit(dest, s)
             }
             CopyTo | MoveTo => self.transfer(s, ps, dest, d == MoveTo),
-            Conflict => Self::send(s, ps, dest, self.extra == "move"),
+            Conflict => {}
+            NewConflict(download, _) => {
+                if download {
+                    s.queue.queue_destination(name.to_owned(), &ps[0])?
+                } else {
+                    let new = unique(&ps[0]);
+                    if self.extra == "folder" {
+                        fs::create_dir(&new)?
+                    } else {
+                        File::create_new(&new)?;
+                    }
+                    s.queue.changed("Create", new)
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -5543,7 +6482,23 @@ mod downloads {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(86400))
-            .user_agent("Nova/0.1")
+            .redirect(reqwest::redirect::Policy::custom(|r| {
+                let url = r.url();
+                if r.previous().len() >= 10
+                    || !matches!(url.scheme(), "http" | "https")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || (url.scheme() == "http"
+                        && r.previous()
+                            .last()
+                            .is_some_and(|prev| prev.scheme() == "https"))
+                {
+                    r.error("Unsafe or excessive download redirect")
+                } else {
+                    r.follow()
+                }
+            }))
+            .user_agent(concat!("Nova/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let res = client
             .get(url)
@@ -5555,6 +6510,7 @@ mod downloads {
         }
         let length = res.content_length();
         let total = length.unwrap_or(0);
+        check_space(dest.parent().ok_or("Missing download folder")?, total)?;
         m.total.store(total, Relaxed);
         let tag = res
             .headers()
@@ -5571,6 +6527,8 @@ mod downloads {
                 .is_some_and(|h| h == "bytes")
             && !res.headers().contains_key(CONTENT_ENCODING);
         staged(dest, |mut file, tmp| {
+            #[cfg(windows)]
+            windows_zone::write(tmp, b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
             if split {
                 let tag = tag.unwrap();
                 let step = total.div_ceil(lanes as u64);
@@ -5636,6 +6594,8 @@ enum Work {
     Pdf(Vec<PathBuf>),
     Merge(Vec<PathBuf>),
     Download(String),
+    ReplaceDownload(String, FileStamp, bool),
+    Reviewed(Vec<Clash>, bool),
     Copy(Vec<PathBuf>),
     Move(Vec<PathBuf>),
     Zip(Vec<PathBuf>, i64),
@@ -5656,7 +6616,9 @@ impl Work {
             Self::Crypt(..) => "Encrypt",
             Self::Pdf(_) => "Save as PDF",
             Self::Merge(_) => "Merge",
-            Self::Download(_) => "Download",
+            Self::Download(_) | Self::ReplaceDownload(..) => "Download",
+            Self::Reviewed(_, true) => "Move",
+            Self::Reviewed(_, false) => "Copy",
             Self::Copy(_) => "Copy",
             Self::Move(_) => "Move",
             Self::Zip(..) => "Compress",
@@ -5890,7 +6852,10 @@ fn run(w: Work, dst: &Path, m: &Meter, rate: &Rate, lanes: usize) -> Res<(String
             }
             let size = member.size();
             m.total.store(size, Relaxed);
-            staged(dst, |file, _| {
+            check_space(dst.parent().ok_or("Missing destination")?, size)?;
+            staged(dst, |file, _temp| {
+                #[cfg(windows)]
+                windows_zone::write(_temp, &windows_zone::read(src)?)?;
                 if pump(member.take(size.saturating_add(1)), file, m, None)? != size {
                     return Err("Bad archive length".into());
                 }
@@ -5909,7 +6874,26 @@ fn run(w: Work, dst: &Path, m: &Meter, rate: &Rate, lanes: usize) -> Res<(String
             Ok(())
         })?,
         Work::Download(url) => download(url, dst, m, rate, lanes)?,
+        Work::ReplaceDownload(link, expected, keep) => {
+            let ready = unique(&dst.with_file_name(format!(
+                ".nova-incoming-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            )));
+            if ready == dst || file_stamp(dst) != Some(*expected) {
+                return Err("Destination changed. Please download again.".into());
+            }
+            download(link, &ready, m, rate, lanes)?;
+            if let Some(p) = replace_ready(&ready, dst, *expected, *keep)? {
+                note = format!("Previous file kept at {}", p.display());
+            }
+        }
+        Work::Reviewed(items, moving) => {
+            check_transfer_space(items.iter().map(|i| &i.from), dst, *moving, m)?;
+            return reviewed(items, *moving, m);
+        }
         Work::Copy(paths) | Work::Move(paths) => {
+            check_transfer_space(paths.iter(), dst, matches!(w, Work::Move(_)), m)?;
             for p in paths {
                 m.check()?;
                 let to =
@@ -6066,6 +7050,12 @@ impl Queue {
         self.revision += 1;
         self.persist_history();
     }
+    fn clear_history(&mut self) -> Res {
+        save("history.json", &Vec::<Record>::new())?;
+        self.past.clear();
+        self.retry.clear();
+        Ok(())
+    }
     fn persist_history(&mut self) {
         if let Err(e) = save("history.json", &self.past) {
             self.message = e.to_string()
@@ -6179,7 +7169,7 @@ impl Queue {
         let mut file = false;
         for j in &self.jobs {
             if j.start.is_some() {
-                if matches!(j.work, Work::Download(_)) {
+                if matches!(j.work, Work::Download(_) | Work::ReplaceDownload(..)) {
                     downloads += 1
                 } else {
                     file = true
@@ -6198,7 +7188,7 @@ impl Queue {
             if j.m.pause.load(Relaxed) {
                 continue;
             }
-            if matches!(j.work, Work::Download(_)) {
+            if matches!(j.work, Work::Download(_) | Work::ReplaceDownload(..)) {
                 if downloads >= p.limit.max(1) {
                     continue;
                 }
@@ -6258,6 +7248,9 @@ mod safety {
             .to_lowercase()
     }
     pub(super) fn data(name: &str) -> PathBuf {
+        if let Some(dir) = PORTABLE.get() {
+            return dir.join(name);
+        }
         dirs::data_local_dir()
             .unwrap_or_else(home)
             .join("NovaRust")
@@ -6272,11 +7265,23 @@ mod safety {
     pub(super) fn save(name: &str, v: &impl Serialize) -> Res {
         let path = data(name);
         fs::create_dir_all(path.parent().unwrap())?;
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let temp = path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let output = options.open(&temp)?;
         // Stream large catalogs and histories to avoid a second full-size copy.
         let temp = Temp(temp);
         {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, File::create(&temp.0)?);
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, output);
             serde_json::to_writer(&mut writer, v)?;
             writer.flush()?;
         }
@@ -6453,8 +7458,8 @@ mod safety {
         let mut reader = File::open(src)?;
         let len = reader.metadata()?.len();
         m.total.store(len, Relaxed);
-        if len > 256 * 1024 * 1024 {
-            return Err("The Rust preview supports encryption up to 256 MiB.".into());
+        if len > 256 * 1024 * 1024 + if decrypt { 52 } else { 0 } {
+            return Err("Nova supports encryption up to 256 MiB.".into());
         }
         let mut header = [0u8; 36];
         header[..8].copy_from_slice(b"NOVAENC1");
@@ -6490,7 +7495,14 @@ mod safety {
                 .map_err(|_| "Encryption failed")?
         }
         m.check()?;
-        staged(dst, |mut f, _| {
+        staged(dst, |mut f, _temp| {
+            #[cfg(windows)]
+            windows_zone::write(_temp, &windows_zone::read(src)?)?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             if !decrypt {
                 f.write_all(&header)?
             }
@@ -6980,11 +7992,72 @@ fn native_properties(paths: &[PathBuf]) -> Res {
     Ok(())
 }
 
+// Keep Windows Internet-zone protection on downloads, copies and extracted files.
+#[cfg(windows)]
+mod windows_zone {
+    use super::*;
+    fn stream(p: &Path) -> PathBuf {
+        let mut s = p.as_os_str().to_owned();
+        s.push(":Zone.Identifier");
+        s.into()
+    }
+    pub(super) fn read(p: &Path) -> Res<Vec<u8>> {
+        let mut v = Vec::new();
+        match File::open(stream(p)) {
+            Ok(f) => {
+                f.take(65537).read_to_end(&mut v)?;
+                if v.len() > 65536 {
+                    return Err("Oversized file origin metadata.".into());
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || matches!(e.raw_os_error(), Some(1 | 50 | 123)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(v)
+    }
+    pub(super) fn write(p: &Path, zone: &[u8]) -> Res {
+        if zone.is_empty() {
+            return Ok(());
+        }
+        match File::create_new(stream(p)) {
+            Ok(mut f) => f.write_all(zone)?,
+            // FAT and some remote filesystems do not support named streams.
+            Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 123)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+}
 fn command(name: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut c = Command::new(name);
+        // Never resolve Windows system utilities relative to a browsed folder or portable drive.
+        let mut c = match name {
+            "powershell.exe" | "rundll32.exe" | "cmd.exe" => {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+                }
+                let mut buf = [0u16; 32768];
+                // SAFETY: the supplied buffer has exactly the reported length.
+                let len =
+                    unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+                let mut dir = if len > 0 && len < buf.len() {
+                    use std::os::windows::ffi::OsStringExt;
+                    PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
+                } else {
+                    return Command::new("");
+                };
+                if name == "powershell.exe" {
+                    dir.push(r"WindowsPowerShell\v1.0");
+                }
+                Command::new(dir.join(name))
+            }
+            _ => Command::new(name),
+        };
         c.creation_flags(0x08000000);
         c
     }
@@ -7032,7 +8105,7 @@ fn terminal(p: &Path) -> Res {
     })
     .current_dir(p)
     .spawn()
-    .or_else(|_| Command::new("cmd.exe").current_dir(p).spawn())?;
+    .or_else(|_| command("cmd.exe").arg("/D").current_dir(p).spawn())?;
     Ok(())
 }
 // ── Save As. Windows owns shell navigation, folder creation and file naming. ──
@@ -7225,19 +8298,18 @@ struct SaveRequest {
     receipt: Option<PathBuf>,
     result: Receiver<Res<Option<PathBuf>>>,
 }
-impl Queue {
-    fn direct_download(&mut self, link: &str, filename: &str, folder: &Path) -> Res {
-        if !folder.is_absolute() {
-            return Err("Enter the full path to a destination folder.".into());
-        }
-        let default = download_path(link, folder)?;
-        let path = if filename.trim().is_empty() {
-            default
-        } else {
-            child(folder, filename.trim())?
-        };
-        self.queue_destination(link.to_owned(), &path)
+fn requested_download(link: &str, filename: &str, folder: &Path) -> Res<PathBuf> {
+    if !folder.is_absolute() {
+        return Err("Enter the full path to a destination folder.".into());
     }
+    let default = download_path(link, folder)?;
+    if filename.trim().is_empty() {
+        Ok(default)
+    } else {
+        child(folder, filename.trim())
+    }
+}
+impl Queue {
     fn pick_download(&mut self, link: &str, folder: &Path, receipt: Option<PathBuf>) -> Res {
         if self.picker.is_some() {
             return Err("Finish the open Save As dialog first.".into());
@@ -7386,7 +8458,7 @@ mod browser {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         ));
         let temp = file.with_extension("tmp");
-        fs::write(&temp, url)?;
+        File::create_new(&temp)?.write_all(url.as_bytes())?;
         fs::rename(temp, &file)?;
         let result = (|| -> Res<bool> {
             command(app.to_str().ok_or("Invalid Nova location")?)
@@ -7953,6 +9025,11 @@ mod desktop {
 }
 
 fn main() {
+    if let Ok(folder) = portable_folder() {
+        if folder.is_dir() {
+            let _ = PORTABLE.set(folder);
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(mode @ ("--nova-choose" | "--nova-connect")) = std::env::args_os()
         .nth(1)
@@ -8005,6 +9082,7 @@ fn main() {
     };
     let options = eframe::NativeOptions {
         viewport: viewport(true),
+        persistence_path: PORTABLE.get().map(|root| root.join("window.ron")),
         vsync: true,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -8493,6 +9571,7 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, local);
+        assert!(matches!(receive()?, Scan::CaughtUp));
         cat.publish(&mut vec![local.clone(), remote.clone(), remote.clone()]);
         let Scan::Results(mut next) = receive()? else {
             panic!("missing live results")
@@ -8852,6 +9931,73 @@ mod tests {
     }
 
     #[test]
+    fn cascade_edges() -> Res {
+        for (x, sign) in [(307., 1.), (1070., -1.), (425., 1.)] {
+            let tmp = Fixture::new();
+            fs::write(tmp.0.join("report.png"), "hello")?;
+            let (ctx, mut b, mut s) = keyboard_fixture(&tmp.0, 1, 1);
+            let menu = Frame::menu(&ctx.style());
+            assert_eq!(menu.shadow, epaint::Shadow::NONE);
+            assert_eq!(menu.corner_radius, CornerRadius::ZERO);
+            let mut render = |events: Vec<Event>| {
+                let result = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 720.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| b.frame(ctx, &mut s),
+                );
+                result
+                    .shapes
+                    .into_iter()
+                    .filter_map(|x| match x.shape {
+                        Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                        _ => None,
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+
+            let pos = pos2(x, 125.);
+            render(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            for _ in 0..4 {
+                render(vec![]);
+            }
+            let parent = render(vec![]);
+            let row = parent["More"];
+            render(vec![Event::PointerMoved(row + vec2(8., 6.))]);
+            for _ in 0..4 {
+                render(vec![]);
+            }
+            let child = render(vec![]);
+            assert!(child.contains_key("History"), "{child:?}");
+            let dx = child["History"].x - row.x;
+            assert!(dx * sign >= 248., "Offset {dx} at {x}: {child:?}");
+            if x == 425. {
+                assert!(child.contains_key("PNG"), "{child:?}");
+                continue;
+            }
+            assert!(child.contains_key("Convert"), "{x}: {child:?}");
+            let convert = child["Convert"];
+            render(vec![Event::PointerMoved(convert + vec2(5., 5.))]);
+            for _ in 0..5 {
+                render(vec![]);
+            }
+            let nested = render(vec![]);
+            assert!(nested.contains_key("PNG"), "{nested:?}");
+            assert!((nested["PNG"].x - convert.x) * sign >= 248.);
+        }
+        Ok(())
+    }
+    #[test]
     fn menu_geometry_and_readme() -> Res {
         let tmp = Fixture::new();
         fs::write(tmp.0.join("report.txt"), "hello")?;
@@ -8925,7 +10071,7 @@ mod tests {
         let (ctx, mut b, mut s) = keyboard_fixture(&f.0, 0, 0);
         for (d, max) in [
             (Dialog::Settings, 720.),
-            (Dialog::Download, 340.),
+            (Dialog::Download, 385.),
             (Dialog::Server, 195.),
         ] {
             b.ask(d.clone(), vec![]);
@@ -8969,7 +10115,7 @@ mod tests {
     }
     #[test]
     fn breadcrumb_feedback() {
-        for theme in 0..6 {
+        for theme in 0..=NOVA_THEME {
             let ctx = Context::default();
             skin(&ctx, theme);
             let frame = |pos| {
@@ -9182,6 +10328,7 @@ mod tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(5))? {
                 Scan::Results(mut rows) => results.append(&mut rows),
+                Scan::CaughtUp => continue,
                 Scan::Done => break,
                 _ => panic!("unexpected response"),
             }
@@ -9899,6 +11046,57 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn sort_row_folder_context_and_hover() -> Res {
+        let f = Fixture::new();
+        fs::write(f.0.join("first.txt"), "a")?;
+        fs::write(f.0.join("second.txt"), "b")?;
+        for (view, x) in [(0, 450.), (0, 980.), (1, 450.), (1, 750.), (2, 450.)] {
+            let (ctx, mut b, mut s) = keyboard_fixture(&f.0, 2, view);
+            s.prefs.theme = NOVA_THEME;
+            skin(&ctx, NOVA_THEME);
+            b.select(0, Modifiers::NONE);
+            let previous = (s.prefs.view, s.prefs.sort, s.prefs.desc);
+            let mut draw = |events| {
+                ctx.run(
+                    RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 720.))),
+                        ..Default::default()
+                    },
+                    |ctx| b.frame(ctx, &mut s),
+                )
+                .shapes
+            };
+            let pos = pos2(x, 87.);
+            for _ in 0..4 {
+                draw(vec![Event::PointerMoved(pos)]);
+            }
+            for pressed in [true, false] {
+                draw(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            draw(vec![]);
+            let menu = draw(vec![]);
+            let item = menu
+                .iter()
+                .find_map(|p| match &p.shape {
+                    Shape::Text(t) if t.galley.text() == "New folder" => Some(t.pos + vec2(6., 6.)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing folder menu at {pos:?}, view {view}"));
+            draw(vec![Event::PointerMoved(item)]);
+            let highlighted = draw(vec![]);
+            assert!(highlighted.iter().any(|p|matches!(&p.shape,Shape::Rect(r) if r.rect.contains(item)&&r.fill==Color32::from_rgb(255,190,133))));
+            assert!(b.selected.is_empty());
+            assert_eq!(previous, (s.prefs.view, s.prefs.sort, s.prefs.desc));
+        }
+        Ok(())
+    }
+    #[test]
     fn blank_context_creation_and_more() -> Res {
         let f = Fixture::new();
         let (ctx, mut b, mut s) = keyboard_fixture(&f.0, 0, 1);
@@ -9965,14 +11163,20 @@ mod tests {
             assert_eq!(s.queue.jobs.last().unwrap().path, f.0.join(expected));
         }
         fs::write(f.0.join("existing.zip"), b"old")?;
-        s.queue.direct_download(url, "existing.zip", &f.0)?;
+        b.ask(Dialog::Download, vec![]);
+        b.input = url.into();
+        b.download_name = "existing.zip".into();
+        b.submit(Dialog::Download, &mut s, &ctx)?;
+        assert!(matches!(b.dialog, Some(Dialog::NewConflict(true, Some(_)))));
+        let d = b.dialog.take().unwrap();
+        b.submit(d, &mut s, &ctx)?;
         assert_eq!(
             s.queue.jobs.last().unwrap().path,
             f.0.join("existing (2).zip")
         );
-        assert!(s.queue.direct_download(url, "../escape", &f.0).is_err());
-        assert!(s.queue.direct_download("bad", "custom.zip", &f.0).is_err());
-        assert!(s.queue.direct_download(url, "", Path::new("")).is_err());
+        assert!(requested_download(url, "../escape", &f.0).is_err());
+        assert!(requested_download("bad", "custom.zip", &f.0).is_err());
+        assert!(requested_download(url, "", Path::new("")).is_err());
         assert_eq!(s.queue.jobs.len(), 4);
         Ok(())
     }
@@ -9986,12 +11190,7 @@ mod tests {
                 (Dialog::Settings, vec!["Grid size", "List and tree size"]),
                 (
                     Dialog::Download,
-                    vec![
-                        "URL",
-                        "File name (leave blank for default)",
-                        "Destination path",
-                        "Download",
-                    ],
+                    vec!["URL", "File name", "Destination path", "Download"],
                 ),
             ] {
                 b.ask(dialog, vec![]);
@@ -10015,5 +11214,429 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn rename_choices_and_stale_confirmation() -> Res {
+        let f = Fixture::new();
+        let src = f.0.join("draft.txt");
+        let dst = f.0.join("final.txt");
+        fs::write(&src, b"new")?;
+        fs::write(&dst, b"previous")?;
+        let (ctx, mut b, mut s) = keyboard_fixture(&f.0, 2, 1);
+        b.ask(Dialog::Rename, vec![src.clone()]);
+        b.input = "final.txt".into();
+        b.submit(Dialog::Rename, &mut s, &ctx)?;
+        let Some(Dialog::RenameCollision(Some(pair))) = b.dialog else {
+            panic!("missing rename choice")
+        };
+        for _ in 0..3 {
+            key_frame(&ctx, &mut b, &mut s, None, Modifiers::NONE);
+        }
+        let frame = key_frame(&ctx, &mut b, &mut s, Some(Key::Enter), Modifiers::NONE);
+        for text in ["Rename", "Replace", "Cancel"] {
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|p| matches!(&p.shape,Shape::Text(t) if t.galley.text()==text)),
+                "{text}"
+            );
+        }
+        assert!(b.dialog.is_some());
+        assert_eq!(fs::read(&dst)?, b"previous");
+        fs::write(&dst, b"changed after prompt")?;
+        assert!(b.replace_rename(&mut s, pair, false).is_err());
+        assert_eq!(fs::read(&src)?, b"new");
+        let dialog = b.dialog.take().unwrap();
+        b.submit(dialog, &mut s, &ctx)?;
+        assert_eq!(fs::read(f.0.join("final (2).txt"))?, b"new");
+        assert_eq!(fs::read(&dst)?, b"changed after prompt");
+        s.queue.reverse(false)?;
+        assert_eq!(fs::read(&src)?, b"new");
+        let folder = f.0.join("folder");
+        fs::create_dir(&folder)?;
+        b.ask(Dialog::Rename, vec![src.clone()]);
+        b.input = "folder".into();
+        b.submit(Dialog::Rename, &mut s, &ctx)?;
+        assert!(matches!(b.dialog, Some(Dialog::RenameCollision(None))));
+        key_frame(&ctx, &mut b, &mut s, Some(Key::Escape), Modifiers::NONE);
+        assert!(b.dialog.is_none() && src.is_file() && folder.is_dir());
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replace_and_recover() -> Res {
+        if std::env::var_os("NOVA_REPLACE_TEST").is_none() {
+            let home = Fixture::new();
+            assert!(Command::new(std::env::current_exe()?)
+                .args(["--exact", "tests::replace_and_recover"])
+                .env("HOME", &home.0)
+                .env("XDG_DATA_HOME", home.0.join("data"))
+                .env("NOVA_REPLACE_TEST", "1")
+                .status()?
+                .success());
+            return Ok(());
+        }
+        let f = Fixture::new();
+        let a = f.0.join("original.txt");
+        let b = f.0.join("target.txt");
+        fs::write(&a, b"current")?;
+        fs::write(&b, b"old")?;
+        let backup = unique(&b);
+        let (_, mut browser, mut shared) = keyboard_fixture(&f.0, 2, 1);
+        browser.paths = vec![a.clone(), b.clone()];
+        browser.replace_rename(&mut shared, regular_pair(&a, &b).unwrap(), false)?;
+        assert!(!a.exists() && !backup.exists());
+        assert_eq!(fs::read(&b)?, b"current");
+        let item = trash::os_limited::list()?
+            .into_iter()
+            .find(|i| i.original_path() == backup)
+            .ok_or("Previous file missing")?;
+        trash::os_limited::restore_all([item])?;
+        assert_eq!(fs::read(&backup)?, b"old");
+        shared.queue.reverse(false)?;
+        assert_eq!(fs::read(&a)?, b"current");
+        Ok(())
+    }
+    #[test]
+    fn drag_card_tracks_pointer() -> Res {
+        let dir = Fixture::new();
+        for n in 0..10 {
+            fs::write(dir.0.join(format!("note{n}.txt")), b"test")?;
+        }
+        for view in 0..3 {
+            for many in [false, true] {
+                let (ctx, mut b, mut s) = keyboard_fixture(&dir.0, 10, view);
+                if many {
+                    b.selected = b.rows.iter().map(|e| e.path.clone()).collect();
+                }
+                let start = if view == 0 {
+                    pos2(307., 160.)
+                } else {
+                    pos2(330., 125.)
+                };
+                let mut tick = |events, ctrl| {
+                    let frame = ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 720.))),
+                            events,
+                            modifiers: Modifiers {
+                                ctrl,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        |ctx| b.frame(ctx, &mut s),
+                    );
+                    frame
+                        .shapes
+                        .into_iter()
+                        .filter_map(|s| {
+                            if let Shape::Text(t) = s.shape {
+                                Some((t.galley.text().to_owned(), t.pos))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                tick(vec![Event::PointerMoved(start)], false);
+                tick(vec![button(start, true)], false);
+                let label = if many { "10 items" } else { "note0.txt" };
+                for pt in [pos2(560., 480.), pos2(705., 510.), pos2(1097., 717.)] {
+                    let labels = tick(vec![Event::PointerMoved(pt)], true);
+                    assert!(
+                        labels.iter().any(|(l, pos)| l == label
+                            && pos.y > 450.
+                            && pos.x < 1090.
+                            && (pt.x > 1000. || pos.x > pt.x)),
+                        "view {view} missing {label}"
+                    );
+                    assert!(labels.iter().any(|(l, _)| l == "Copy"));
+                }
+                let labels = tick(vec![button(pos2(1097., 717.), false)], false);
+                assert!(!labels.iter().any(|(l, _)| l == "10 items" || l == "Copy"));
+                assert!(b.drag_icon.is_none());
+                assert!(s.queue.jobs.is_empty());
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn search_activity_ends_while_index_continues() -> Res {
+        let tmp = Fixture::new();
+        let target = tmp.0.join("match");
+        fs::create_dir(&target)?;
+        let (ctx, mut b, mut s) = keyboard_fixture(&tmp.0, 1, 0);
+        s.catalog = Catalog::default();
+        s.catalog.building.store(true, Relaxed);
+        b.query = "match".into();
+        b.refresh(&s);
+        assert!(b.searching);
+        for _ in 0..150 {
+            b.tick(&s);
+            if !b.searching {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!b.searching && b.rows.iter().any(|e| e.path == target));
+        let check = |b: &mut Browser, s: &mut Shared| {
+            let out = key_frame(&ctx, b, s, None, Modifiers::NONE);
+            assert!(!out.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Text(t) if matches!(t.galley.text(),"Searching…"|"Indexing…"))));
+        };
+        check(&mut b, &mut s);
+        b.refresh(&s);
+        let stop = b.stop.clone();
+        let stale = b.tx.clone();
+        b.open(target.clone(), &s);
+        assert!(stop.load(Relaxed) && !b.searching && b.query.is_empty() && b.pending.is_none());
+        assert_eq!(b.dir, target);
+        assert!(stale.send(Scan::Done).is_err());
+        check(&mut b, &mut s);
+        s.catalog.building.store(false, Relaxed);
+        Ok(())
+    }
+    #[test]
+    fn nova_theme_preserves_legacy_ids() {
+        assert_eq!(Prefs::default().theme, NOVA_THEME);
+        for id in 0..=NOVA_THEME {
+            let prefs: Prefs = serde_json::from_value(serde_json::json!({"theme":id})).unwrap();
+            assert_eq!(prefs.theme, id);
+        }
+    }
+    #[test]
+    fn destination_rules() -> Res {
+        assert_eq!(
+            suggested_dirs("https://example.org/a%2EPDF?key=x", "")[0].0,
+            "Documents"
+        );
+        assert_eq!(
+            suggested_dirs("https://example.org/a.pdf", "a.jpg")[0].0,
+            "Photos"
+        );
+        assert!(check_capacity(Some(1), 2, Path::new(".")).is_err());
+        check_capacity(Some(2), 2, Path::new("."))
+    }
+    #[test]
+    fn rollback_and_refuse_changed_file() -> Res {
+        let f = Fixture::new();
+        let p = f.0.join("original");
+        fs::write(&p, "original")?;
+        let stamp = file_stamp(&p).unwrap();
+        assert!(replace_file(&p, stamp, false, || Err("simulated failure".into())).is_err());
+        assert_eq!(fs::read(&p)?, b"original");
+        fs::write(&p, "changed")?;
+        assert!(replace_file(&p, stamp, false, || panic!()).is_err());
+        assert_eq!(fs::read(&p)?, b"changed");
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transfer_and_portable_profile() -> Res {
+        let f = Fixture::new();
+        if std::env::var_os("NOVA_TEST_PORTABLE").is_none() {
+            assert!(Command::new(std::env::current_exe()?)
+                .args(["--exact", "tests::transfer_and_portable_profile"])
+                .env("HOME", &f.0)
+                .env("XDG_DATA_HOME", f.0.join("data"))
+                .env("NOVA_TEST_PORTABLE", "1")
+                .status()?
+                .success());
+            return Ok(());
+        }
+        let root = f.0.join("NovaData");
+        fs::create_dir(&root)?;
+        PORTABLE.set(root.clone()).unwrap();
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst)?;
+        let paths = ["a", "b", "c"].map(|n| f.0.join(n));
+        for p in &paths {
+            fs::write(p, "new")?
+        }
+        for n in ["a", "b"] {
+            fs::write(dst.join(n), "old")?
+        }
+        let mut r = Review::new(paths.to_vec(), dst.clone(), true);
+        assert_eq!(r.conflicts.len(), 2);
+        r.each = true;
+        assert!(!r.choose(Decision::Replace));
+        assert!(r.choose(Decision::Skip));
+        let mut s = Shared::new();
+        r.queue(&mut s);
+        s.queue.changed("Test", dst.clone());
+        fs::create_dir_all(data("thumbnails"))?;
+        s.clear_cache()?;
+        assert_eq!(s.queue.jobs.len(), 1);
+        assert!(s.queue.past.is_empty());
+        assert!(!root.join("thumbnails").exists());
+        assert_eq!(fs::read_to_string(root.join("history.json"))?.trim(), "[]");
+        let j = s.queue.jobs.remove(0);
+        let (_, moves) = run(j.work, &j.path, &Meter::default(), &Rate::default(), 1)?;
+        assert_eq!(moves.len(), 2);
+        assert_eq!(fs::read(dst.join("a"))?, b"new");
+        assert_eq!(fs::read(dst.join("b"))?, b"old");
+        assert_eq!(fs::read(dst.join("c"))?, b"new");
+        assert!(!paths[0].exists() && paths[1].exists() && !paths[2].exists());
+        Ok(())
+    }
+    #[test]
+    fn here_filters_without_waiting_for_index() -> Res {
+        let f = Fixture::new();
+        let root = f.0.join("album");
+        fs::create_dir_all(root.join("nested"))?;
+        for name in ["sun.JPG", "snow.heic", "notes.txt", "nested/other.png"] {
+            fs::write(root.join(name), "test")?;
+        }
+        fs::write(f.0.join("outside.png"), "test")?;
+        let cat = Catalog::default();
+        cat.walk(&f.0);
+        for (q, n) in [
+            ("images", 4),
+            ("images, here", 2),
+            ("photos,here", 2),
+            ("documents, HERE", 1),
+            ("sun images, here", 1),
+        ] {
+            cat.building.store(q.contains(','), Relaxed);
+            let (tx, rx) = mpsc::channel();
+            cat.search(q.into(), root.clone(), tx, Arc::default(), false);
+            let mut hits = 0;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(2))? {
+                    Scan::Results(rows) => hits += rows.len(),
+                    Scan::Done => break,
+                    _ => panic!("unexpected scan event"),
+                }
+            }
+            assert_eq!(hits, n, "{q}");
+        }
+        assert_eq!(search_scope("here"), ("here", false));
+        Ok(())
+    }
+    #[test]
+    fn retired_theme_maps_to_nova() {
+        for id in [0, 1, 2, 3, 5, 6] {
+            assert_eq!(interface::saved_theme(id), id);
+        }
+        assert_eq!(interface::saved_theme(4), NOVA_THEME);
+    }
+    #[test]
+    fn rename_other_preserves_versions() -> Res {
+        for moving in [true, false] {
+            let f = Fixture::new();
+            let dst = f.0.join("target");
+            fs::create_dir(&dst)?;
+            let src = f.0.join("Report.pdf");
+            let target = dst.join("Report.pdf");
+            fs::write(&src, "incoming")?;
+            fs::write(&target, "old")?;
+            fs::write(dst.join("Report (2).pdf"), "older")?;
+            let mut r = Review::new(vec![src.clone()], dst.clone(), moving);
+            assert!(r.choose(Decision::RenameOther));
+            reviewed(&r.items, moving, &Meter::default())?;
+            assert_eq!(fs::read(&target)?, b"incoming");
+            assert_eq!(fs::read(dst.join("Report (2).pdf"))?, b"older");
+            assert_eq!(fs::read(dst.join("Report (3).pdf"))?, b"old");
+            assert_eq!(src.exists(), !moving);
+            assert_eq!(fs::read_dir(&dst)?.count(), 3);
+        }
+        Ok(())
+    }
+    #[test]
+    fn rename_other_commit_and_rollback() -> Res {
+        let f = Fixture::new();
+        let p = f.0.join("notes.txt");
+        fs::write(&p, "first")?;
+        let stamp = file_stamp(&p).unwrap();
+        assert!(replace_file(&p, stamp, true, || Err("failure".into())).is_err());
+        assert_eq!(fs::read(&p)?, b"first");
+        replace_file(&p, file_stamp(&p).unwrap(), true, || {
+            File::create_new(&p)?;
+            Ok(())
+        })?;
+        assert_eq!(fs::read(f.0.join("notes (2).txt"))?, b"first");
+        assert_eq!(fs::metadata(p)?.len(), 0);
+        Ok(())
+    }
+    #[test]
+    fn photo_scope_excludes_nonimages_and_matches_uppercase() -> Res {
+        let f = Fixture::new();
+        for n in [
+            "phone.HEIC",
+            "one.JpG",
+            "photo.png.bak",
+            "file",
+            "notes.dat",
+            "notes.長い",
+        ] {
+            fs::write(f.0.join(n), "data")?;
+        }
+        fs::create_dir(f.0.join("album.jpg"))?;
+        let (tx, rx) = mpsc::channel();
+        Catalog::default().search("photos, here".into(), f.0.clone(), tx, Arc::default(), true);
+        let mut hits = 0;
+        while let Scan::Results(rows) = rx.recv_timeout(Duration::from_secs(3))? {
+            hits += rows.len();
+        }
+        assert_eq!(hits, 2);
+        Ok(())
+    }
+    #[test]
+    fn bulk_rename_rejects_nested_in_either_order() -> Res {
+        let f = Fixture::new();
+        let dir = f.0.join("group");
+        fs::create_dir(&dir)?;
+        let file = dir.join("a.txt");
+        fs::write(&file, "test")?;
+        assert!(bulk_plan(&[dir.clone(), file.clone()], "batch").is_err());
+        assert!(bulk_plan(&[file, dir], "batch").is_err());
+        Ok(())
+    }
+    #[test]
+    fn reject_incomplete_download_without_publishing() -> Res {
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let addr = server.local_addr()?;
+        let f = Fixture::new();
+        let dst = f.0.join("file.bin");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = server.accept() {
+                let mut buf = [0; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\nConnection: close\r\n\r\npartial",
+                );
+            }
+        });
+        assert!(download(
+            &format!("http://{addr}/test"),
+            &dst,
+            &Meter::default(),
+            &Rate::default(),
+            1
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&f.0)?.count(), 0);
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_origin_survives_copy() -> Res {
+        let f = Fixture::new();
+        let a = f.0.join("origin");
+        let b = f.0.join("copy");
+        fs::write(&a, "data")?;
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        windows_zone::write(&a, zone)?;
+        copy_item(&a, &b, &Meter::default())?;
+        assert_eq!(windows_zone::read(&b)?, zone);
+        Ok(())
     }
 }
