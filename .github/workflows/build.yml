@@ -1,0 +1,39 @@
+name: Build Nova
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: build
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with Windows SDK
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: build/target/release/nova.exe
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y squashfs-tools
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: bash packaging/linux.sh
+      - run: ./Nova-*.AppImage --appimage-extract-and-run --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux-x86_64
+          path: |
+            build/*.AppImage
+            build/*.tar.xz

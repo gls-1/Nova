@@ -1,0 +1,11 @@
+/build/target/
+/build/*.AppImage
+/build/*.tar.xz
+/build/NovaData/
+/nova
+/*.exe
+/*.AppImage
+/*.tar.xz
+/*.zip
+/SHA256SUMS.txt
+/squashfs-root/
